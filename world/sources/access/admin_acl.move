@@ -10,7 +10,6 @@ public struct AdminACL has key {
 #[error(code = 0)]
 const ENotAuthorized: vector<u8> = b"Not authorized";
 
-
 public fun add_authorized_address(admin_acl: &mut AdminACL, address: address, ctx: &TxContext) {
     assert!(is_authorized_address(admin_acl, ctx.sender()), ENotAuthorized);
     admin_acl.authorized_addresses.add(address, true);

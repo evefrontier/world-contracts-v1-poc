@@ -2,113 +2,154 @@
 module world::structure_tests;
 
 use sui::test_scenario as ts;
-use world::structure::{Self, Structure, StructureConfig, Anchor, OwnerCap};
-use world::system_service;
-use world::admin_acl;
-use world::transport::{Self, Jump};
-use world::is_proximity::{Self, IsProximity};
-use world::jump_permit::{Self, JumpPermit};
+use world::{admin_acl, location_service, structure, system_service};
 
 const ADMIN: address = @0xA071;
 const PLAYER: address = @0xA11CE;
 
+public struct TestFirmwareModule has store {
+    value: u64,
+}
+
+// Verifies structure creation emits an anchor request requiring authorization.
 #[test]
-fun anchor() {
+fun create() {
     let mut sc = ts::begin(ADMIN);
-    structure::init_for_testing(sc.ctx());           // shares StructureConfig, adds SystemAuthorization
     sc.next_tx(PLAYER);
 
-    let cfg = sc.take_shared<StructureConfig>();
-    let (s, mut req) = structure::anchor(&cfg, sc.ctx());
+    let (s, mut req) = structure::create(sc.ctx());
 
-    assert!(req.remaining() == 1);                   // SystemAuthorization
+    assert!(req.remaining() == 1);
 
     let acl = admin_acl::init_for_testing(sc.ctx());
     system_service::is_authorized(&mut req, &acl, sc.ctx());
     req.complete();
 
     structure::share(s);
-    ts::return_shared(cfg);
     admin_acl::destroy_for_testing(acl);
     sc.end();
 }
 
-#[test, expected_failure(abort_code = world::structure::ENotAuthorized)]
-fun non_admin_cannot_add_rule() {
+// Verifies structure destruction emits and completes its authorization request.
+#[test]
+fun destroy() {
     let mut sc = ts::begin(ADMIN);
+    sc.next_tx(PLAYER);
+
+    let (s, mut req) = structure::create(sc.ctx());
     let acl = admin_acl::init_for_testing(sc.ctx());
-    structure::init_for_testing(sc.ctx());
-    sc.next_tx(PLAYER);                             
+    system_service::is_authorized(&mut req, &acl, sc.ctx());
+    req.complete();
 
-    let mut cfg = sc.take_shared<StructureConfig>();
-    structure::add_requirement<Anchor>(
-        &mut cfg, &acl, system_service::requirement(), sc.ctx(),
-    );     
+    let mut destroy_req = structure::destroy(s, sc.ctx());
+    assert!(destroy_req.remaining() == 1);
+    system_service::is_authorized(&mut destroy_req, &acl, sc.ctx());
+    destroy_req.complete();
 
-    abort                  
+    admin_acl::destroy_for_testing(acl);
+    sc.end();
 }
 
+// Verifies arbitrary typed firmware state can be attached to a structure.
 #[test]
-fun admin_can_remove_seeded_rule_so_anchor_has_zero_requirements() {
+fun attach_firmware_module_to_structure() {
     let mut sc = ts::begin(ADMIN);
-    let acl = admin_acl::init_for_testing(sc.ctx());
-    structure::init_for_testing(sc.ctx());
-    sc.next_tx(ADMIN);
+    sc.next_tx(PLAYER);
 
-    let mut cfg = sc.take_shared<StructureConfig>();
-    structure::remove_requirement<Anchor>(
-        &mut cfg, &acl, system_service::requirement(), sc.ctx(),
+    let (mut s, mut req) = structure::create(sc.ctx());
+    let acl = admin_acl::init_for_testing(sc.ctx());
+    system_service::is_authorized(&mut req, &acl, sc.ctx());
+    req.complete();
+
+    let attach_req = structure::attach_module(
+        &mut s,
+        TestFirmwareModule { value: 42 },
+        vector[],
+        sc.ctx(),
+    ).build(sc.ctx());
+    assert!(attach_req.remaining() == 0);
+    attach_req.complete();
+
+    structure::share(s);
+    admin_acl::destroy_for_testing(acl);
+    sc.end();
+}
+
+// Verifies an action can be registered after module attachment.
+#[test]
+fun register_action_to_module() {
+    let mut sc = ts::begin(ADMIN);
+    sc.next_tx(PLAYER);
+
+    let (mut s, mut req) = structure::create(sc.ctx());
+    let acl = admin_acl::init_for_testing(sc.ctx());
+    system_service::is_authorized(&mut req, &acl, sc.ctx());
+    req.complete();
+
+    structure::attach_module(&mut s, TestFirmwareModule { value: 42 }, vector[], sc.ctx())
+        .build(sc.ctx())
+        .complete();
+    structure::register_action<TestFirmwareModule>(
+        &mut s,
+        structure::action("test:fire", vector[], vector[]),
+        internal::permit(),
+        sc.ctx(),
     );
-    sc.next_tx(PLAYER);
-    let (s, req) = structure::anchor(&cfg, sc.ctx());
-    assert!(req.remaining() == 0);    
-    req.complete();
 
-    admin_acl::destroy_for_testing(acl);
-    ts::return_shared(cfg);
+    let (_, fire_req_builder) = structure::interact<TestFirmwareModule>(
+        &mut s,
+        "test:fire",
+        internal::permit(),
+        sc.ctx(),
+    );
+    let mut fire_req = fire_req_builder.build(sc.ctx());
+    fire_req.complete();
+
     structure::share(s);
+    admin_acl::destroy_for_testing(acl);
     sc.end();
 }
 
+// Verifies interacting with a module action exposes state and requirements.
 #[test]
-fun transport_can_be_attached_to_structure() {
+fun interact_for_specific_module_action() {
     let mut sc = ts::begin(ADMIN);
+    sc.next_tx(PLAYER);
+
+    let (mut s, mut req) = structure::create(sc.ctx());
     let acl = admin_acl::init_for_testing(sc.ctx());
-    structure::init_for_testing(sc.ctx());       
-    
-    sc.next_tx(ADMIN);
-    let cfg = sc.take_shared<StructureConfig>();
-    let (mut s, mut req) = structure::anchor(&cfg, sc.ctx());
-    
     system_service::is_authorized(&mut req, &acl, sc.ctx());
     req.complete();
-    ts::return_shared(cfg);
+
+    structure::attach_module(
+        &mut s,
+        TestFirmwareModule { value: 42 },
+        vector[
+            structure::action(
+                "test:scan",
+                vector[],
+                vector[location_service::requirement(vector[1, 2, 3])],
+            ),
+        ],
+        sc.ctx(),
+    )
+        .build(sc.ctx())
+        .complete();
+
+    let (firmware_module, scan_req_builder) = structure::interact<TestFirmwareModule>(
+        &mut s,
+        "test:scan",
+        internal::permit(),
+        sc.ctx(),
+    );
+    assert!(structure::inner(firmware_module).value == 42);
+
+    let mut scan_req = scan_req_builder.build(sc.ctx());
+    assert!(scan_req.remaining() == 1);
+    location_service::verify_proximity(&mut scan_req, sc.ctx());
+    scan_req.complete();
+
     structure::share(s);
-
-    sc.next_tx(ADMIN);
-    let owner_cap = sc.take_from_sender<OwnerCap>();
-    transfer::public_transfer(owner_cap, PLAYER);
-    let mut s = sc.take_shared<Structure>();
-    transport::attach(&mut s, &acl, sc.ctx());
-    transport::add_default_requirement<Jump>(&mut s, &acl, is_proximity::requirement(), sc.ctx());
-    ts::return_shared(s);
-
-    sc.next_tx(PLAYER);
-    let mut s = sc.take_shared<Structure>();
-
-    // add custom requirement by a player to the transport module
-    let permit = jump_permit::mint_jump_permit(&s, sc.ctx());
-    let owner_cap = sc.take_from_sender<OwnerCap>();
-    transport::add_custom_requirement<Jump>(&mut s, &owner_cap, jump_permit::requirement(), sc.ctx());
-    
-    let mut req = transport::jump(&s, sc.ctx());
-    is_proximity::verify_proximity(&mut req, sc.ctx());
-    jump_permit::verify_need_jump_permit(&mut req, &permit, sc.ctx());
-    req.complete();
-    ts::return_shared(s);
-    transfer::public_transfer(permit, PLAYER);
-    sc.return_to_sender(owner_cap);
-   
     admin_acl::destroy_for_testing(acl);
     sc.end();
 }

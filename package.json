@@ -1,0 +1,15 @@
+{
+  "name": "world-contracts-v1-poc",
+  "version": "1.0.0",
+  "type": "module",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "fmt": "prettier --plugin=@mysten/prettier-plugin-move --write \"world/sources/**/**.move\""
+  },
+  "dependencies": {
+    "@mysten/prettier-plugin-move": "^0.3.5",
+    "prettier": "^3.8.3"
+  }
+}

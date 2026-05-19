@@ -2,9 +2,7 @@
 /// authorised by the system" (a system cap or sponsor address).
 module world::system_service;
 
-use world::request::Request;
-use world::requirement::{Self, Requirement};
-use world::admin_acl::AdminACL;
+use world::{admin_acl::AdminACL, request::Request, requirement::{Self, Requirement}};
 
 /// Marker; only this module can mint `internal::Permit<SystemAuthorization>`.
 public struct SystemAuthorization has drop {}

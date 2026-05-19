@@ -3,133 +3,151 @@
 /// requirement vectors.
 module world::structure;
 
-use world::request::{Self, Request};
-use world::requirement::Requirement;
-use sui::table::{Self, Table};
-use std::type_name::{Self, TypeName};
-use world::system_service::{Self, SystemAuthorization};
-use world::admin_acl::AdminACL;
+use std::string::String;
 use sui::dynamic_field as df;
+use world::{
+    owner_cap,
+    request::{Self, Request, RequestBuilder},
+    requirement::Requirement,
+    system_service
+};
 
-// Common requirements for all structures
-public struct StructureConfig has key, store {
-    id: UID,
-    requirements: Table<TypeName, vector<Requirement>>, // can be renamed structure/system requirement
-}
+// TODO : would be nice to have a global config for all actions as requirements
+// so its easy to add requirements without upgrading contract
+
+const VERSION: u64 = 1;
 
 public struct Structure has key {
     id: UID,
     owner_cap_id: ID,
-    //requirements: Table<TypeName, vector<Requirement>> // per structure requirements
+    // location_hash: Option<vector<u8>>,
 }
 
+public struct Action has store {
+    name: String,
+    system_requirements: vector<Requirement>,
+    custom_requirements: vector<Requirement>,
+}
+
+public struct Module<T> has store {
+    actions: vector<Action>,
+    inner: T,
+}
 public struct ModuleKey<phantom T>() has copy, drop, store;
 
-// TODO : move this to a separate module
-public struct OwnerCap has key, store {
-    id: UID,
-    structure_id: ID,
-}
-
 #[error(code = 0)]
-const ENotAuthorized: vector<u8> = b"Not authorized";
-#[error(code = 2)]
-const EModuleAlreadyAttached: vector<u8> = b"Firmware already attached";
-#[error(code = 3)]
-const EModuleNotAttached: vector<u8> = b"Firmware not attached";
+const EActionNotFound: vector<u8> = "Action is not registered for module";
 
-// This is a action marker typeName for the Anchor action. We need this to add requirements per action
-public struct Anchor has drop {}
-
+/// Create a structure and owner cap, returning the anchor authorization request.
 #[allow(lint(self_transfer))]
-public fun anchor(cfg: &StructureConfig, ctx: &mut TxContext): (Structure, Request) {
+public fun create(ctx: &mut TxContext): (Structure, Request) {
     let s_uid = object::new(ctx);
-    let s_id  = s_uid.to_inner();
-    let cap = OwnerCap { id: object::new(ctx), structure_id: s_id };
+    let s_id = s_uid.to_inner();
+    let cap = owner_cap::create(s_id, ctx);
     let s = Structure { id: s_uid, owner_cap_id: object::id(&cap) };
-    let req = request::new(
-        b"structure:anchor".to_string(),
-        option::some(object::id(&s)),
-        default_requirement<Anchor>(cfg), 
-    );
-    transfer::transfer(cap, ctx.sender());
+
+    let req_builder = request::new("structure:anchor")
+        .with_structure_id(s.id.to_inner())
+        .with_requirement(system_service::requirement())
+        .with_version(VERSION);
+    let req = req_builder.build(ctx);
+    owner_cap::transfer(cap, ctx.sender());
     (s, req)
 }
 
+/// Share a newly created structure object.
 public fun share(s: Structure) {
     transfer::share_object(s);
 }
 
-public fun attach_module<T:  store>(s: &mut Structure, admin_acl: &AdminACL, _: internal::Permit<T>, state: T, ctx: &mut TxContext) {
-    assert!(admin_acl.is_authorized_address(ctx.sender()), ENotAuthorized);
-    let key = ModuleKey<T>();
-    assert!(!df::exists_(&s.id, key), EModuleAlreadyAttached);
-    df::add(&mut s.id, key, state);
+/// Delete a structure and return the destroy authorization request.
+public fun destroy(s: Structure, ctx: &mut TxContext): Request {
+    let req_builder = request::new("structure:destroy")
+        .with_structure_id(s.id.to_inner())
+        .with_requirement(system_service::requirement())
+        .with_version(VERSION);
+    let req = req_builder.build(ctx);
+    let Structure { id, owner_cap_id: _ } = s;
+
+    object::delete(id);
+    req
 }
 
-public fun detach_module<T: store>(s: &mut Structure, admin_acl: &AdminACL, _: internal::Permit<T>, ctx: &mut TxContext): T {
-    assert!(admin_acl.is_authorized_address(ctx.sender()), ENotAuthorized);
-    let key = ModuleKey<T>();
-    assert!(df::exists_(&s.id, key), EModuleNotAttached);
-    df::remove<ModuleKey<T>, T>(&mut s.id, key)
+/// Attach typed module state to a structure as a dynamic field.
+public fun attach_module<T: store>(
+    s: &mut Structure,
+    inner: T,
+    actions: vector<Action>,
+    _ctx: &mut TxContext,
+): RequestBuilder {
+    df::add(
+        &mut s.id,
+        ModuleKey<T>(),
+        Module {
+            actions,
+            inner,
+        },
+    );
+
+    request::new("attach").with_version(VERSION).with_structure_id(s.id.to_inner())
 }
 
-// can this also made a request ?
-public fun add_requirement<A>(
-    cfg: &mut StructureConfig,
-    acl: &AdminACL,
-    r: Requirement,
-    ctx: &TxContext,
+/// Register an action that can later be invoked for module type `T`.
+public fun register_action<T: store>(
+    s: &mut Structure,
+    action: Action,
+    _: internal::Permit<T>,
+    _ctx: &mut TxContext,
 ) {
-    assert!(acl.is_authorized_address(ctx.sender()), ENotAuthorized);
-    let key = type_name::with_original_ids<A>();
-    if (cfg.requirements.contains(key)) {
-        cfg.requirements.borrow_mut(key).push_back(r);
-    } else {
-        cfg.requirements.add(key, vector[r]);
-    };
+    let mod = df::borrow_mut<_, Module<T>>(&mut s.id, ModuleKey<T>());
+    mod.actions.push_back(action);
 }
 
-public fun remove_requirement<A>(
-    cfg: &mut StructureConfig, acl: &AdminACL, r: Requirement, ctx: &TxContext,
-) {
-    assert!(acl.is_authorized_address(ctx.sender()), ENotAuthorized);
-    let key = type_name::with_original_ids<A>();
-    let reqs = cfg.requirements.borrow_mut(key);
-    let target = r;
-    let idx = reqs.find_index!(|x| x == target);
-    if (idx.is_some()) {
-        reqs.swap_remove(idx.destroy_some());
-    }
+/// Trigger a registered action and collect its requirements into a request builder.
+public fun interact<T: store>(
+    s: &mut Structure,
+    name: String,
+    _: internal::Permit<T>,
+    _ctx: &mut TxContext,
+): (&mut Module<T>, RequestBuilder) {
+    let structure_id = s.id.to_inner();
+    let mut request = request::new(name).with_version(VERSION).with_structure_id(structure_id);
+    let mod = df::borrow_mut<_, Module<T>>(&mut s.id, ModuleKey<T>());
+    let idx = mod.actions.find_index!(|action| &action.name == &name);
+    assert!(idx.is_some(), EActionNotFound);
+    let action = mod.actions.borrow(idx.destroy_some());
+
+    action.system_requirements.do_ref!(|req| request = request.with_requirement(*req));
+    action.custom_requirements.do_ref!(|req| request = request.with_requirement(*req));
+
+    (mod, request)
 }
 
-public(package) fun default_requirement<A>(cfg: &StructureConfig): vector<Requirement> {
-    let key = type_name::with_original_ids<A>();
-    if (cfg.requirements.contains(key)) *cfg.requirements.borrow(key)
-    else vector[]
-}
+// === Getters ===
+
+public fun id(s: &Structure): ID { object::id(s) }
 
 public fun owner_cap_id(s: &Structure): ID { s.owner_cap_id }
-public fun structure_id_of(cap: &OwnerCap): ID { cap.structure_id }
 
-public fun module_state<T:  store>(s: &Structure, _: internal::Permit<T>): &T {
+public fun inner<T>(s: &Module<T>): &T { &s.inner }
+
+public fun inner_mut<T>(s: &mut Module<T>): &mut T { &mut s.inner }
+
+/// Construct an action descriptor with system and custom requirements.
+public fun action(
+    name: String,
+    system_requirements: vector<Requirement>,
+    custom_requirements: vector<Requirement>,
+): Action {
+    Action { name, system_requirements, custom_requirements }
+}
+
+/// Borrow typed module state without triggering an action.
+public fun module_ref<T: store>(s: &Structure, _: internal::Permit<T>): &Module<T> {
     df::borrow(&s.id, ModuleKey<T>())
 }
 
-public fun module_state_mut<T:  store>(s: &mut Structure, _: internal::Permit<T>): &mut T {
+/// Mutably borrow typed module state without triggering an action.
+public fun module_mut<T: store>(s: &mut Structure, _: internal::Permit<T>): &mut Module<T> {
     df::borrow_mut(&mut s.id, ModuleKey<T>())
-}
-
-fun init(ctx: &mut TxContext) {
-    let mut cfg = StructureConfig { id: object::new(ctx), requirements: table::new(ctx) };
-    cfg.requirements.add(
-        type_name::with_original_ids<Anchor>(),
-        vector[system_service::requirement()],
-    );
-    transfer::share_object(cfg);
-}
-
-#[test_only]
-public fun init_for_testing(ctx: &mut TxContext) {
-    init(ctx);
 }
